@@ -79,6 +79,7 @@ pub(super) struct Badminton {
     shuttle_unit: i32, // shuttlecock cell size in pixels
     shuttle: (f64, f64),
     vel: (f64, f64),
+    accum: f64,
     flying: bool,
     last_hitter: Option<Side>,
     server: Side,
@@ -118,6 +119,7 @@ impl Badminton {
             shuttle_unit: (pet.s * 2 / 3).max(3),
             shuttle: (0.0, 0.0),
             vel: (0.0, 0.0),
+            accum: 0.0,
             flying: false,
             last_hitter: None,
             server: Side::You,
@@ -168,6 +170,7 @@ impl Badminton {
 
     fn reset_serve(&mut self, now: f64) {
         self.flying = false;
+        self.accum = 0.0;
         self.last_hitter = None;
         self.vel = (0.0, 0.0);
         self.serve_at = now + SERVE_DELAY;
@@ -275,8 +278,8 @@ impl Badminton {
 
     fn fly(&mut self, now: f64, dt: f64, pet: &mut Pet) {
         let prev = self.shuttle;
-        let mut t = 0.0;
-        while t < dt {
+        self.accum += dt;
+        while self.accum >= STEP {
             let before = self.shuttle;
             let (mut p, mut v) = (self.shuttle, self.vel);
             self.step(&mut p, &mut v);
@@ -287,7 +290,7 @@ impl Badminton {
                 self.vel = (-self.vel.0 * 0.15, self.vel.1 * 0.3);
                 self.sound = Some(Sound::Wall);
             }
-            t += STEP;
+            self.accum -= STEP;
         }
 
         if self.last_hitter != Some(Side::You)
@@ -821,5 +824,34 @@ mod tests {
         }
         println!("{landed_in}/200 of Clawd's shots land in");
         assert!((140..=195).contains(&landed_in), "mostly in, with the odd mistake");
+    }
+
+    #[test]
+    fn shuttle_flight_speed_is_independent_of_frame_rate() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1500,
+        };
+        let fly_for = |fps: usize, secs: f64| {
+            let mut pet = Pet::new(9, area);
+            let mut game = Badminton::new(area, &mut pet);
+            game.flying = true;
+            game.last_hitter = Some(Side::You);
+            game.shuttle = (game.left + 0.1 * game.w, game.floor - 0.5 * game.w);
+            game.vel = (0.3 * game.w, -0.4 * game.w);
+            let dt = 1.0 / fps as f64;
+            let frames = (secs * fps as f64).round() as usize;
+            for i in 1..=frames {
+                game.fly(i as f64 * dt, dt, &mut pet);
+            }
+            game.shuttle
+        };
+        let p60 = fly_for(60, 0.4);
+        let p165 = fly_for(165, 0.4);
+        let p240 = fly_for(240, 0.4);
+        assert!((p165.0 - p60.0).abs() < 4.0, "165Hz ({p165:?}) vs 60Hz ({p60:?})");
+        assert!((p240.0 - p60.0).abs() < 4.0, "240Hz ({p240:?}) vs 60Hz ({p60:?})");
     }
 }

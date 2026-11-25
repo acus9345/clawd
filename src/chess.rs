@@ -376,6 +376,12 @@ impl Position {
         moves
     }
 
+    fn has_legal_move(&self) -> bool {
+        let mut moves = Vec::with_capacity(48);
+        self.pseudo_moves(&mut moves);
+        moves.into_iter().any(|m| !self.play(m).in_check(self.side))
+    }
+
     /// The position after `m`, which must be one of `legal_moves`. Pawns always promote to queens.
     pub fn play(&self, m: Move) -> Position {
         let (from, to) = (m.from as usize, m.to as usize);
@@ -508,17 +514,26 @@ impl Search {
             return 0;
         }
         let key = self.seen[self.seen.len() - 1];
-        if pos.halfmove >= 100 || self.seen[..self.seen.len() - 1].contains(&key) {
+        if self.seen[..self.seen.len() - 1].contains(&key) {
             return 0;
         }
         let in_check = pos.in_check(pos.side);
         let depth = if in_check && ply < 12 { depth + 1 } else { depth }; // look a little deeper at checks
         if depth <= 0 {
+            if !pos.has_legal_move() {
+                return if in_check { -(MATE - ply) } else { 0 };
+            }
+            if pos.halfmove >= 100 {
+                return 0;
+            }
             return self.quiesce(pos, alpha, beta, ply);
         }
         let mut moves = pos.legal_moves();
         if moves.is_empty() {
             return if in_check { -(MATE - ply) } else { 0 };
+        }
+        if pos.halfmove >= 100 {
+            return 0;
         }
         order_moves(pos, &mut moves);
         for m in moves {
@@ -655,5 +670,20 @@ mod tests {
         assert_eq!(stalemate.status(&[]), Status::Stalemate);
         let bare = Position::from_fen("7k/8/6K1/8/8/8/8/8 w - - 0 1").unwrap();
         assert_eq!(bare.status(&[]), Status::Draw);
+    }
+
+    #[test]
+    fn avoids_stalemate_when_winning_at_shallow_depth() {
+        let pos = Position::from_fen("7k/8/4K3/5Q2/8/8/8/8 w - - 0 1").unwrap();
+        let m = best_move(&pos, &[pos.key()], Duration::ZERO, 7).unwrap();
+        assert_ne!(pos.play(m).status(&[]), Status::Stalemate);
+    }
+
+    #[test]
+    fn plays_mate_in_one_at_halfmove_99() {
+        let pos = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 99 1").unwrap();
+        let m = best_move(&pos, &[pos.key()], Duration::from_millis(500), 7).unwrap();
+        assert_eq!((m.from, m.to), (3, 59)); // Rd1-d8#
+        assert_eq!(pos.play(m).status(&[]), Status::Checkmate { winner: WHITE });
     }
 }

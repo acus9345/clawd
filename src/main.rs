@@ -2039,7 +2039,7 @@ unsafe extern "system" fn board_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
 /// Shows the right-click menu and acts on pet choices; returns the chosen item so the caller can
 /// start or stop games. `stop` labels the stop item while a game is running.
-unsafe fn show_menu(hwnd: HWND, pet: &mut Pet, at: POINT, stop: Option<PCWSTR>) -> Result<usize> {
+unsafe fn show_menu(hwnd: HWND, pet: &mut Pet, at: POINT, stop: Option<PCWSTR>, clock: &Instant) -> Result<usize> {
     let menu = CreatePopupMenu()?;
     if let Some(label) = stop {
         AppendMenuW(menu, MF_STRING, MENU_STOP, label)?;
@@ -2065,6 +2065,7 @@ unsafe fn show_menu(hwnd: HWND, pet: &mut Pet, at: POINT, stop: Option<PCWSTR>) 
     let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, None).0 as usize;
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(menu)?;
+    pet.now = clock.elapsed().as_secs_f64();
 
     match choice {
         MENU_PET => pet.pet(),
@@ -2432,7 +2433,7 @@ fn main() -> Result<()> {
                             Some(Game::Chess(..)) => Some(w!("Stop chess")),
                             None => None,
                         };
-                        match show_menu(hwnd, &mut pet, cursor, stop_label)? {
+                        match show_menu(hwnd, &mut pet, cursor, stop_label, &clock)? {
                             MENU_STOP => stop_game = true,
                             choice @ (MENU_PONG | MENU_BADMINTON | MENU_CHESS) => start = Some(choice),
                             _ => {}
