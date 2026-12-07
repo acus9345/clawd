@@ -236,9 +236,11 @@ impl Badminton {
     pub(super) fn update(&mut self, now: f64, dt: f64, cursor: POINT, pet: &mut Pet) -> bool {
         self.sound = None;
         let u = self.unit as f64;
+        let max_rx = (self.net_x - 0.02 * self.w).max(self.left);
+        let max_ry = (self.floor - 4.0 * u).max(self.top);
         let racket = (
-            (cursor.x as f64).clamp(self.left, self.net_x - 0.02 * self.w),
-            (cursor.y as f64).clamp(self.top, self.floor - 4.0 * u),
+            (cursor.x as f64).clamp(self.left, max_rx),
+            (cursor.y as f64).clamp(self.top, max_ry),
         );
         let swept_from = self.racket;
         self.racket = racket;
@@ -291,18 +293,12 @@ impl Badminton {
                 self.sound = Some(Sound::Wall);
             }
             self.accum -= STEP;
-        }
-
-        if self.last_hitter != Some(Side::You)
-            && self.shuttle.0 < self.net_x
-            && segment_distance(prev, self.shuttle, self.racket) < PLAYER_REACH * self.s
-        {
-            self.player_hit(now, pet);
-        } else if self.last_hitter != Some(Side::Clawd)
-            && self.shuttle.0 > self.net_x
-            && segment_distance(prev, self.shuttle, self.clawd_racket()) < CLAWD_REACH * self.s
-        {
-            self.clawd_hit(now, false, pet);
+            if self.shuttle.1 >= self.floor
+                || self.shuttle.0 < self.left - 0.25 * self.w
+                || self.shuttle.0 > self.right + 0.25 * self.w
+            {
+                break;
+            }
         }
 
         let (x, y) = self.shuttle;
@@ -316,6 +312,19 @@ impl Badminton {
                 Side::You
             };
             self.point(winner, now, pet);
+            return;
+        }
+
+        if self.last_hitter != Some(Side::You)
+            && self.shuttle.0 < self.net_x
+            && segment_distance(prev, self.shuttle, self.racket) < PLAYER_REACH * self.s
+        {
+            self.player_hit(now, pet);
+        } else if self.last_hitter != Some(Side::Clawd)
+            && self.shuttle.0 > self.net_x
+            && segment_distance(prev, self.shuttle, self.clawd_racket()) < CLAWD_REACH * self.s
+        {
+            self.clawd_hit(now, false, pet);
         }
     }
 
@@ -463,7 +472,9 @@ impl Badminton {
         };
         let reach = CLAWD_RUN * self.w * dt;
         let step = (target - self.clawd_x).clamp(-reach, reach);
-        self.clawd_x = (self.clawd_x + step).clamp(self.net_x + 0.08 * self.w, self.right - 0.03 * self.w);
+        let min_cx = self.net_x + 0.08 * self.w;
+        let max_cx = (self.right - 0.03 * self.w).max(min_cx);
+        self.clawd_x = (self.clawd_x + step).clamp(min_cx, max_cx);
         if self.over_at.is_some() || now < self.mood_until {
             return; // still celebrating or sulking
         }
@@ -853,5 +864,39 @@ mod tests {
         let p240 = fly_for(240, 0.4);
         assert!((p165.0 - p60.0).abs() < 4.0, "165Hz ({p165:?}) vs 60Hz ({p60:?})");
         assert!((p240.0 - p60.0).abs() < 4.0, "240Hz ({p240:?}) vs 60Hz ({p60:?})");
+    }
+
+    #[test]
+    fn in_bounds_landing_is_not_pushed_out_by_post_floor_substeps() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1500,
+        };
+        let mut pet = Pet::new(9, area);
+        let mut game = Badminton::new(area, &mut pet);
+        game.flying = true;
+        game.last_hitter = Some(Side::You);
+        // One substep above the floor, 20px inside the right line: substep 1 lands ~4px inside,
+        // whereas remaining substeps in a 60 Hz frame would carry x past `right` if not stopped.
+        game.shuttle = (game.right - 20.0, game.floor - 1.0);
+        game.vel = (1.5 * game.w, 0.5 * game.w);
+        game.fly(1.0, 1.0 / 60.0, &mut pet);
+        assert_eq!(game.scores, [1, 0], "shuttle landed in bounds and must score for You");
+    }
+
+    #[test]
+    fn badminton_handles_small_area_without_panicking() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 20,
+        };
+        let mut pet = Pet::new(9, area);
+        let mut game = Badminton::new(area, &mut pet);
+        let cursor = POINT { x: 20, y: 10 };
+        assert!(game.update(0.1, 1.0 / 60.0, cursor, &mut pet));
     }
 }

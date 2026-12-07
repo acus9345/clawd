@@ -35,14 +35,14 @@ use std::io::Write;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1021,6 +1021,7 @@ impl Canvas<'_> {
 struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
     bits: *mut u32,
     w: i32,
     h: i32,
@@ -1029,8 +1030,9 @@ struct Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            let _ = DeleteDC(self.dc);
+            let _ = SelectObject(self.dc, self.old_bitmap);
             let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
         }
     }
 }
@@ -1038,6 +1040,9 @@ impl Drop for Surface {
 impl Surface {
     unsafe fn new(w: i32, h: i32) -> Result<Self> {
         let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(Error::from_win32());
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1051,11 +1056,23 @@ impl Surface {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        SelectObject(dc, bitmap);
+        let bitmap = match CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) => bitmap,
+            Err(err) => {
+                let _ = DeleteDC(dc);
+                return Err(err);
+            }
+        };
+        let old_bitmap = SelectObject(dc, bitmap);
+        if old_bitmap.is_invalid() || bits.is_null() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            return Err(Error::from_win32());
+        }
         Ok(Surface {
             dc,
             bitmap,
+            old_bitmap,
             bits: bits.cast(),
             w,
             h,
@@ -1252,7 +1269,8 @@ impl Pong {
     /// Advances the game; returns false once it's over and Clawd has finished reacting.
     fn update(&mut self, now: f64, dt: f64, cursor_y: f64, pet: &mut Pet) -> bool {
         self.sound = None;
-        let target = (cursor_y - self.paddle_h / 2.0).clamp(self.top, self.bottom - self.paddle_h);
+        let max_y = (self.bottom - self.paddle_h).max(self.top);
+        let target = (cursor_y - self.paddle_h / 2.0).clamp(self.top, max_y);
         if dt > 0.0 {
             self.player_vy = (target - self.player_y) / dt;
         }
@@ -1388,8 +1406,8 @@ impl Pong {
             rest
         };
         let reach = CLAWD_REACH * self.s * dt;
-        self.clawd_y =
-            (self.clawd_y + (target - self.clawd_y).clamp(-reach, reach)).clamp(self.top, self.bottom - self.paddle_h);
+        let max_y = (self.bottom - self.paddle_h).max(self.top);
+        self.clawd_y = (self.clawd_y + (target - self.clawd_y).clamp(-reach, reach)).clamp(self.top, max_y);
     }
 
     /// Where the ball's top edge will be when it reaches `x`, folding in bounces off the top and bottom.
@@ -1419,6 +1437,7 @@ impl Layer {
     }
 
     unsafe fn with_class(instance: HMODULE, w: i32, h: i32, class: PCWSTR, extra: WINDOW_EX_STYLE) -> Result<Self> {
+        let surface = Surface::new(w, h)?;
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra,
             class,
@@ -1433,7 +1452,6 @@ impl Layer {
             instance,
             None,
         )?;
-        let surface = Surface::new(w, h)?;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(Layer { hwnd, surface })
     }
@@ -1703,7 +1721,6 @@ impl Chess {
 
     fn update(&mut self, pet: &mut Pet) {
         let now = pet.now;
-        self.sound = None;
         let reply = match &self.thinking {
             Some((receive, start)) if now - start >= THINK_MIN => match receive.try_recv() {
                 Ok(reply) => Some(reply),
@@ -2037,34 +2054,44 @@ unsafe extern "system" fn board_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
+struct MenuGuard(HMENU);
+
+impl Drop for MenuGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
 /// Shows the right-click menu and acts on pet choices; returns the chosen item so the caller can
 /// start or stop games. `stop` labels the stop item while a game is running.
 unsafe fn show_menu(hwnd: HWND, pet: &mut Pet, at: POINT, stop: Option<PCWSTR>, clock: &Instant) -> Result<usize> {
-    let menu = CreatePopupMenu()?;
+    let menu = MenuGuard(CreatePopupMenu()?);
     if let Some(label) = stop {
-        AppendMenuW(menu, MF_STRING, MENU_STOP, label)?;
+        AppendMenuW(menu.0, MF_STRING, MENU_STOP, label)?;
     } else {
         let wander_flags = if pet.wander { MF_STRING | MF_CHECKED } else { MF_STRING };
-        AppendMenuW(menu, MF_STRING, MENU_PONG, w!("Play ping pong"))?;
-        AppendMenuW(menu, MF_STRING, MENU_BADMINTON, w!("Play badminton"))?;
-        AppendMenuW(menu, MF_STRING, MENU_CHESS, w!("Play chess"))?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, MF_STRING, MENU_PET, w!("Pet"))?;
-        AppendMenuW(menu, MF_STRING, MENU_DANCE, w!("Dance"))?;
-        AppendMenuW(menu, MF_STRING, MENU_CODE, w!("Write some code"))?;
-        AppendMenuW(menu, MF_STRING, MENU_FLIP, w!("Backflip"))?;
-        AppendMenuW(menu, MF_STRING, MENU_NAP, w!("Nap time"))?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu, wander_flags, MENU_WANDER, w!("Wander around"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_PONG, w!("Play ping pong"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_BADMINTON, w!("Play badminton"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_CHESS, w!("Play chess"))?;
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(menu.0, MF_STRING, MENU_PET, w!("Pet"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_DANCE, w!("Dance"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_CODE, w!("Write some code"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_FLIP, w!("Backflip"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_NAP, w!("Nap time"))?;
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(menu.0, wander_flags, MENU_WANDER, w!("Wander around"))?;
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-    AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"))?;
+    AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+    AppendMenuW(menu.0, MF_STRING, MENU_QUIT, w!("Quit"))?;
 
     // The menu only dismisses properly when its owner is in the foreground.
     let _ = SetForegroundWindow(hwnd);
-    let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, None).0 as usize;
+    let choice = TrackPopupMenu(menu.0, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, None).0 as usize;
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-    DestroyMenu(menu)?;
+    drop(menu);
     pet.now = clock.elapsed().as_secs_f64();
 
     match choice {
@@ -2346,6 +2373,64 @@ mod tests {
         );
         assert_eq!(pong.scores[1], WIN_SCORE);
     }
+
+    #[test]
+    fn chess_player_move_capture_and_win_emit_sound() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1500,
+        };
+        let mut pet = Pet::new(9, area);
+        let mut game = Chess::new(area, &mut pet);
+        let click = |game: &Chess, sq: u8| {
+            let (x, y) = game.square_origin(sq);
+            let half = SQUARE * game.unit / 2;
+            POINT {
+                x: game.x as i32 + x + half,
+                y: game.y as i32 + y + half,
+            }
+        };
+
+        // Player move followed by same-frame `update()` must preserve the move sound.
+        assert!(game.click(click(&game, 12), &mut pet)); // e2
+        assert!(game.click(click(&game, 28), &mut pet)); // e4
+        game.update(&mut pet);
+        assert_eq!(game.sound.take(), Some(Sound::Move));
+        game.update(&mut pet);
+        assert_eq!(game.sound.take(), None);
+
+        // Player checkmate fanfare must also survive same-frame `update()`.
+        game.thinking = None;
+        game.pos = chess::Position::from_fen("6k1/6p1/5QK1/8/8/8/8/8 w - - 0 1").unwrap();
+        assert!(game.click(click(&game, 45), &mut pet)); // Qf6
+        assert!(game.click(click(&game, 54), &mut pet)); // Qxg7#
+        game.update(&mut pet);
+        assert_eq!(game.sound.take(), Some(Sound::PlayerWins));
+
+        // Direct capture sound check.
+        game.status = chess::Status::Playing;
+        game.thinking = None;
+        game.pos = chess::Position::from_fen("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1").unwrap();
+        assert!(game.click(click(&game, 28), &mut pet)); // e4
+        assert!(game.click(click(&game, 35), &mut pet)); // exd5
+        game.update(&mut pet);
+        assert_eq!(game.sound.take(), Some(Sound::Capture));
+    }
+
+    #[test]
+    fn pong_handles_small_area_without_panicking() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 20,
+        };
+        let mut pet = Pet::new(9, area);
+        let mut pong = Pong::new(area, &mut pet);
+        assert!(pong.update(0.1, 1.0 / 60.0, 10.0, &mut pet));
+    }
 }
 
 fn main() -> Result<()> {
@@ -2436,6 +2521,7 @@ fn main() -> Result<()> {
                         match show_menu(hwnd, &mut pet, cursor, stop_label, &clock)? {
                             MENU_STOP => stop_game = true,
                             choice @ (MENU_PONG | MENU_BADMINTON | MENU_CHESS) => start = Some(choice),
+                            MENU_QUIT => return Ok(()),
                             _ => {}
                         }
                     }
@@ -2481,7 +2567,7 @@ fn main() -> Result<()> {
                 }
                 Some(Game::Chess(chess, _)) => {
                     chess.update(&mut pet);
-                    (chess.sound, false)
+                    (chess.sound.take(), false)
                 }
                 None => (None, false),
             };
