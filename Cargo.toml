@@ -1,6 +1,6 @@
 [package]
 name = "clawd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Clawd, a desktop pet that lives on your taskbar"
 license = "MIT"
