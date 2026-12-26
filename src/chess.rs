@@ -200,9 +200,17 @@ impl Position {
     }
 
     /// Identifies the position for repetition checks (the move counters don't matter).
+    /// A square a pawn just skipped only makes a difference if a pawn can take there.
     pub fn key(&self) -> u64 {
+        let ep = self.ep.filter(|&to| {
+            [to as i32 - 1, to as i32 + 1]
+                .into_iter()
+                .filter_map(|beside| square(to as i32 / 8 - self.side as i32, beside - to as i32 / 8 * 8))
+                .filter(|&from| self.board[from] == PAWN * self.side)
+                .any(|from| !self.play(Move { from: from as u8, to }).in_check(self.side))
+        });
         let mut hasher = DefaultHasher::new();
-        (self.board, self.side, self.castling, self.ep).hash(&mut hasher);
+        (self.board, self.side, self.castling, ep).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -670,6 +678,47 @@ mod tests {
         assert_eq!(stalemate.status(&[]), Status::Stalemate);
         let bare = Position::from_fen("7k/8/6K1/8/8/8/8/8 w - - 0 1").unwrap();
         assert_eq!(bare.status(&[]), Status::Draw);
+    }
+
+    #[test]
+    fn repetition_counts_from_a_double_pawn_step() {
+        let sq = |name: &str| (name.as_bytes()[1] - b'1') * 8 + (name.as_bytes()[0] - b'a');
+        let mut pos = Position::start();
+        let mut history = vec![pos.key()];
+        // 1. e4, then both sides move a knight out and back twice: the position after e4 stands three times.
+        for (from, to) in [
+            ("e2", "e4"),
+            ("b8", "c6"),
+            ("b1", "c3"),
+            ("c6", "b8"),
+            ("c3", "b1"),
+            ("b8", "c6"),
+            ("b1", "c3"),
+            ("c6", "b8"),
+            ("c3", "b1"),
+        ] {
+            assert_eq!(pos.status(&history), Status::Playing);
+            pos = pos.play(Move {
+                from: sq(from),
+                to: sq(to),
+            });
+            history.push(pos.key());
+        }
+        assert_eq!(pos.status(&history), Status::Draw);
+        // With a pawn that can take in passing, the right to do so makes it another position.
+        let fen = |ep: &str| {
+            Position::from_fen(&format!("4k3/8/8/8/3pP3/8/8/4K3 b - {ep} 0 1"))
+                .unwrap()
+                .key()
+        };
+        assert_ne!(fen("e3"), fen("-"));
+        // Not if the pawn is pinned (here on the d-file).
+        let pinned = |ep: &str| {
+            Position::from_fen(&format!("3k4/8/8/8/3pP3/8/8/3RK3 b - {ep} 0 1"))
+                .unwrap()
+                .key()
+        };
+        assert_eq!(pinned("e3"), pinned("-"));
     }
 
     #[test]
